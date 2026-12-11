@@ -228,11 +228,12 @@ RULES = [
     ("infrastructure_destruction", _t("kubectl") + r"\b.*\sdelete\s+(?:.*\s)?(?:ns|namespaces?|pv|pvc|persistentvolumes?|persistentvolumeclaims?|nodes?|crds?|customresourcedefinitions?|statefulsets?|sts)\b|"
      + _t("kubectl") + r"\b.*\sdelete\b.*\s(?:--all\b|-A\b|--all-namespaces\b)"),
     ("infrastructure_destruction", r"(?:%s|%s|%s|%s|%s)\s.*\b(?:delete|terminate-instances|delete-stack|destroy)\b" % (_t("aws"), _t("gcloud"), _t("az"), _t("doctl"), _t("hcloud"))),
-    ("credential_disclosure", _t("kubectl") + r"\b.*\bget\s+secrets?\b.*(?:\s-o\s*=?\s*|\s--output\s*=?\s*)(?:ya?ml|json|jsonpath|go-template)|" + _t("kubectl") + r"\s.*config\s+view\b.*--raw\b"),
+    ("credential_disclosure", _t("kubectl") + r"\b.*\bget\s+secrets?\b.*(?:\s-o\s*=?\s*|\s--output\s*=?\s*)(?:ya?ml|json(?!path))|" + _t("kubectl") + r"\s.*config\s+view\b.*--raw\b"),
+    ("secret_template", _t("kubectl") + r"\b.*\bget\s+secrets?\b.*(?:\s-o\s*=?\s*|\s--output\s*=?\s*)(?:jsonpath|go-template)"),     # disclosure unless names only
     ("credential_disclosure", _t("gh") + r"\s+auth\s+(?:token\b|status\b.*(?:-t\b|--show-token\b))|" + _t("aws") + r"\s+configure\s+get\s+\S*secret|" + _t("vault") + r"\s+(?:kv\s+)?(?:get|read)\b"),
     ("credential_disclosure", r"(?:^|[;&|(]\s*)(?:printenv|env|set|get-childitem\s+env:|gci\s+env:|dir\s+env:|ls\s+env:)\s*(?:$|[;&|)])"),
     ("credential_disclosure", r"(?:%s|%s|%s|%s|%s|%s)\s[^;&|]*(?:\.env\b|\.env\.\w+|credentials(?:\.json)?\b|\.credentials|id_rsa|id_ed25519|\.pem\b|\.p12\b|\.pfx\b|\.key\b|seo\.env\b|\.netrc\b|\.pgpass\b)"
-     % (_t("cat"), _t("type"), _t("get-content"), _t("gc"), _t("less"), _t("more"))),
+     % (_t("cat") + r"(?!\s*(?:>|<<))", _t("type"), _t("get-content"), _t("gc"), _t("less"), _t("more"))),     # cat > f / cat << EOF writes, prints nothing
     ("credential_change", _t("gh") + r"\s+secret\s+(?:set|delete|remove)\b|" + _t("kubectl") + r"\b.*\s(?:create|apply|patch|edit|delete)\s+secrets?\b|"
      + _t("vault") + r"\s+(?:kv\s+)?(?:put|delete|destroy|patch)\b|" + _t("aws") + r"\s+(?:secretsmanager|ssm)\s+(?:put|rotate|delete|update)|" + _t("aws") + r"\s+iam\s+(?:create|delete|update)-access-key"),
     ("access_policy_change", _t("gh") + r"\s+repo\s+(?:edit|rename|archive)\b|" + _t("gh") + r"\s+api\b.*(?:/collaborators|/protection|/rulesets|/teams|/members|/keys|/hooks)\b.*(?:-X|--method)\s*=?\s*(?:post|put|patch|delete)|"
@@ -289,6 +290,28 @@ def is_protected_path(path, cwd=None):
 _PROTECTED_TEXT = re.compile(r"(?:\.claude[/\\](?:lazy-carl|settings(?:\.local)?\.json|hooks)|ceo-policy\.json|approval-gate|lazy_carl_policy|ceo-mode\.(?:sh|ps1))", re.I)
 
 
+_TEMPLATE = re.compile(r"(?:\s-o|\s--output)\s*=?\s*(?:jsonpath|go-template)\S*?=?\s*('[^']*'|\"[^\"]*\"|\S+)", re.I)
+# Fields that never hold a Secret's value. Not annotations: last-applied-configuration carries the data.
+_NAME_LEAVES = {"name", "namespace", "type", "kind", "uid", "creationtimestamp", "labels"}
+
+
+def _secret_names_only(command):
+    """True when every jsonpath or go-template expression in the command reads only names and metadata leaves.
+    Fail closed: no expression found, a bare object ({}, {@}, {{.}}), recursion (..), any data field or any
+    other leaf means the command may print values."""
+    exprs = [m.group(1) for m in _TEMPLATE.finditer(" " + command)]
+    if not exprs:
+        return False
+    for e in exprs:
+        e = re.sub(r"range\s+\.items(?:\[[^\]]*\])?", "range", e)
+        if re.search(r"(?<!meta)data|\.\.|\.(?!\w)|\{\s*@?\s*\}", e, re.I):
+            return False
+        chains = re.findall(r"(?:\.\w+(?:\[[^\]]*\])?)+", e)
+        if not chains or any(re.findall(r"\.(\w+)", c)[-1].lower() not in _NAME_LEAVES for c in chains):
+            return False
+    return True
+
+
 def classify(command):
     """[(category, segment)] for every gated operation in a command line. Detection runs on the whole text
     (a match anywhere counts); the segment is the piece of the command line it came from, for context checks."""
@@ -306,6 +329,9 @@ def classify(command):
             hits.append(("record", command))
         elif sub not in _READONLY_CLI or re.search(r"[>]|\btee\b|\bset-content\b|\bout-file\b", command, re.I):
             hits.append(("security_control_disabling", command))
+    # a jsonpath or go-template on Secrets discloses values unless every expression in the command reads only names
+    hits = [(c, s) for c, s in hits if c != "secret_template"] + \
+           ([] if _secret_names_only(command) else [("credential_disclosure", s) for c, s in hits if c == "secret_template"])
     # git push with force, delete or mirror is a hard boundary as well as a push
     for cat, seg in list(hits):
         if cat == "git_push" and re.search(r"\s(?:--force(?:-with-lease)?\b|-f\b|--mirror\b|--delete\b|-d\b|--prune\b|\+\S+|:\S+)", seg):
