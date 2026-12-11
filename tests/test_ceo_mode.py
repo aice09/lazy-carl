@@ -164,7 +164,8 @@ class Independent(Isolated):
         k = "kubectl -n app get secret"
         for cmd in ("cat > values.yaml <<'EOF'\nexistingSecret: app-db-credentials\nEOF", "cat <<'EOF' > v.yaml\nname: x-credentials\nEOF",
                     k + "s -o jsonpath='{.items[*].metadata.name}'", k + "s -o jsonpath='{range .items[*]}{.metadata.name}{\"\\n\"}{end}'",
-                    k + "s -o go-template='{{range .items}}{{.metadata.name}}{{end}}'", k + " x -o jsonpath='{.type} {.metadata.name}'"):
+                    k + "s -o go-template='{{range .items}}{{.metadata.name}}{{end}}'", k + " x -o jsonpath='{.type} {.metadata.name}'",
+                    k + "s -o name; kubectl get pods -o jsonpath='{.items[*].status.phase}'", k + "s -o name && kubectl get pods -o yaml"):
             self.assertNotIn("credential_disclosure", [c for c, _ in P.classify(cmd)], cmd)
         for cmd in (k + " x -o yaml", k + " x -o json", k + " x -o jsonpath='{.data.password}'", k + "s -o jsonpath='{.items[*].stringData}'",
                     k + "s -o jsonpath='{.items[*]}'", k + " x -o jsonpath='{}'", k + " x -o jsonpath='{@}'", k + " x -o jsonpath='{..password}'",
@@ -172,8 +173,22 @@ class Independent(Isolated):
                     k + " x -o go-template='{{index .data \"p\"}}'", k + "s -o go-template='{{range $s := .items}}{{$s}}{{end}}'",
                     k + "s -o jsonpath='{range .items[?(@.metadata.name==\"x\")]}{.data.p}{end}'", k + " x -o jsonpath-file=t.txt",
                     k + "s -o jsonpath='{.items[*].metadata.name}' && " + k + " x -o jsonpath='{.data}'",
-                    "cat ~/.aws/credentials", "cat ./gcp/app-credentials.json", "cat .env", "cat .env > copy.txt"):
+                    k + " x -l 'a in (b|c)' -o jsonpath='{.data}'", k + " x \\\n  -o jsonpath='{.data.p}'", k + " x -o 'yaml'",
+                    k + " x -o \"jsonpath={.data}\"", k + " x -o jsonpath='{.data}' ; echo \"unbalanced",
+                    "cat ~/.aws/credentials", "cat ./gcp/app-credentials.json", "cat .env", "cat .env > copy.txt",
+                    # parsing must follow the shell: redirections, quoting, flag spellings and order
+                    k + " x 2>&1 -o yaml", k + " x >&2 -o yaml", k + " x &>/dev/stderr -o yaml", k + " x >| out -o yaml",
+                    k + " x -o $'yaml'", "cat > /dev/stderr ~/.aws/credentials", "cat >/dev/tty .env", "cat <<< x .env",
+                    k + " x -o jsonpath='{.metadata.name}'\"{.data.p}\"", k + " x -o jsonpath='{.metadata.name}' --template='{.data.p}'",
+                    k + " x -o go-template --template='{{.data.p}}'", k + " x -o go-template='{{.metadata.name}}{{$}}'",
+                    k + " x -o jsonpath='{$}'", k + " x -ojsonpath='{.data}'", k + " x -o=jsonpath='{.data}'",
+                    k + " x -o template='{{.data.p}}'", k + " x -o templatefile=t.tmpl", k + " x -o custom-columns=P:.data.p",
+                    "kubectl get -n app secret x -o yaml", "kubectl get -o yaml secret x", "kubectl get secret/x -o yaml",
+                    "kubectl get 'secret' x -o yaml", k + " x --template='{{.data.p}}'", k + " x -o jsonpath"):
             self.assertIn("credential_disclosure", [c for c, _ in P.classify(cmd)], cmd)
+        for cmd in (k + "s -o custom-columns=NAME:.metadata.name,TYPE:.type", "kubectl get configmap my-secret -o yaml",
+                    k + "s -o name", k + "s -o wide", k + "s"):
+            self.assertNotIn("credential_disclosure", [c for c, _ in P.classify(cmd)], cmd)
 
     def test_credential_disclosure_is_denied_by_default(self):
         for cmd in ("kubectl get secret db -o yaml", "gh auth token", "cat .env", "printenv", "Get-Content .\\.env", "kubectl config view --raw"):

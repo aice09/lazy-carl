@@ -2,6 +2,15 @@
 
 All notable changes to this project are recorded here. The format follows Keep a Changelog, and the project uses semantic versioning.
 
+## [2.1.3] - 2026-12-12
+
+### Fixed
+
+- Security: 2.1.2 let some file reads and Secret templates through the `credential_disclosure` boundary. Its `cat` exception and its names-only template check were too loose. Upgrade from 2.1.2.
+- Security, older gaps: Secret output was not matched for some spellings of the output flag, the resource and the flag order, nor for the `template`, `templatefile` and `custom-columns` formats.
+- Getting Secrets is now judged per command, with the command line split the way the shell splits it (quotes, escapes, redirections, line continuations). Output is allowed only when every output flag prints names: `-o name`, `-o wide`, or templates and custom columns that read only name-like fields. Listing Secret names next to another command's jsonpath or YAML output is no longer denied.
+- The file-printing rule now matches within one line, so a heredoc body is not taken for the command.
+
 ## [2.1.2] - 2026-12-12
 
 ### Fixed

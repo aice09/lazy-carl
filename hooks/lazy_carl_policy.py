@@ -15,7 +15,7 @@ Policy files (JSON):  user    $CLAUDE_CONFIG_DIR/lazy-carl/ceo-policy.json (defa
 The gate never returns "allow": in Independent mode it steps aside and Claude Code's own
 permission settings decide. A CEO approval never overrides the runtime permission policy.
 """
-import argparse, copy, datetime, fnmatch, hashlib, json, os, re, subprocess, sys
+import argparse, copy, datetime, fnmatch, hashlib, json, os, re, shlex, subprocess, sys
 
 VERSION = 1
 MODES = ("supervised", "independent")
@@ -228,12 +228,13 @@ RULES = [
     ("infrastructure_destruction", _t("kubectl") + r"\b.*\sdelete\s+(?:.*\s)?(?:ns|namespaces?|pv|pvc|persistentvolumes?|persistentvolumeclaims?|nodes?|crds?|customresourcedefinitions?|statefulsets?|sts)\b|"
      + _t("kubectl") + r"\b.*\sdelete\b.*\s(?:--all\b|-A\b|--all-namespaces\b)"),
     ("infrastructure_destruction", r"(?:%s|%s|%s|%s|%s)\s.*\b(?:delete|terminate-instances|delete-stack|destroy)\b" % (_t("aws"), _t("gcloud"), _t("az"), _t("doctl"), _t("hcloud"))),
-    ("credential_disclosure", _t("kubectl") + r"\b.*\bget\s+secrets?\b.*(?:\s-o\s*=?\s*|\s--output\s*=?\s*)(?:ya?ml|json(?!path))|" + _t("kubectl") + r"\s.*config\s+view\b.*--raw\b"),
-    ("secret_template", _t("kubectl") + r"\b.*\bget\s+secrets?\b.*(?:\s-o\s*=?\s*|\s--output\s*=?\s*)(?:jsonpath|go-template)"),     # disclosure unless names only
+    ("credential_disclosure", _t("kubectl") + r"\s.*config\s+view\b.*--raw\b"),
+    # Getting Secrets with an output flag: a loose match here, judged per command by _secret_output_part()
+    ("secret_get", _t("kubectl") + r"\b.*\bget\b(?=.*secret)(?=.*(?:\s-o|\s--output|\s--template))"),
     ("credential_disclosure", _t("gh") + r"\s+auth\s+(?:token\b|status\b.*(?:-t\b|--show-token\b))|" + _t("aws") + r"\s+configure\s+get\s+\S*secret|" + _t("vault") + r"\s+(?:kv\s+)?(?:get|read)\b"),
     ("credential_disclosure", r"(?:^|[;&|(]\s*)(?:printenv|env|set|get-childitem\s+env:|gci\s+env:|dir\s+env:|ls\s+env:)\s*(?:$|[;&|)])"),
-    ("credential_disclosure", r"(?:%s|%s|%s|%s|%s|%s)\s[^;&|]*(?:\.env\b|\.env\.\w+|credentials(?:\.json)?\b|\.credentials|id_rsa|id_ed25519|\.pem\b|\.p12\b|\.pfx\b|\.key\b|seo\.env\b|\.netrc\b|\.pgpass\b)"
-     % (_t("cat") + r"(?!\s*(?:>|<<))", _t("type"), _t("get-content"), _t("gc"), _t("less"), _t("more"))),     # cat > f / cat << EOF writes, prints nothing
+    ("credential_disclosure", r"(?:%s|%s|%s|%s|%s|%s)\s[^;&|\n]*(?:\.env\b|\.env\.\w+|credentials(?:\.json)?\b|\.credentials|id_rsa|id_ed25519|\.pem\b|\.p12\b|\.pfx\b|\.key\b|seo\.env\b|\.netrc\b|\.pgpass\b)"
+     % (_t("cat"), _t("type"), _t("get-content"), _t("gc"), _t("less"), _t("more"))),     # one line: a heredoc body is not the command
     ("credential_change", _t("gh") + r"\s+secret\s+(?:set|delete|remove)\b|" + _t("kubectl") + r"\b.*\s(?:create|apply|patch|edit|delete)\s+secrets?\b|"
      + _t("vault") + r"\s+(?:kv\s+)?(?:put|delete|destroy|patch)\b|" + _t("aws") + r"\s+(?:secretsmanager|ssm)\s+(?:put|rotate|delete|update)|" + _t("aws") + r"\s+iam\s+(?:create|delete|update)-access-key"),
     ("access_policy_change", _t("gh") + r"\s+repo\s+(?:edit|rename|archive)\b|" + _t("gh") + r"\s+api\b.*(?:/collaborators|/protection|/rulesets|/teams|/members|/keys|/hooks)\b.*(?:-X|--method)\s*=?\s*(?:post|put|patch|delete)|"
@@ -290,32 +291,102 @@ def is_protected_path(path, cwd=None):
 _PROTECTED_TEXT = re.compile(r"(?:\.claude[/\\](?:lazy-carl|settings(?:\.local)?\.json|hooks)|ceo-policy\.json|approval-gate|lazy_carl_policy|ceo-mode\.(?:sh|ps1))", re.I)
 
 
-_TEMPLATE = re.compile(r"(?:\s-o|\s--output)\s*=?\s*(?:jsonpath|go-template)\S*?=?\s*('[^']*'|\"[^\"]*\"|\S+)", re.I)
 # Fields that never hold a Secret's value. Not annotations: last-applied-configuration carries the data.
 _NAME_LEAVES = {"name", "namespace", "type", "kind", "uid", "creationtimestamp", "labels"}
+_TEMPLATED = ("jsonpath", "jsonpath-as-json", "go-template", "template", "custom-columns")
 
 
-def _secret_names_only(command):
-    """True when every jsonpath or go-template expression in the command reads only names and metadata leaves.
-    Fail closed: no expression found, a bare object ({}, {@}, {{.}}), recursion (..), any data field or any
-    other leaf means the command may print values."""
-    exprs = [m.group(1) for m in _TEMPLATE.finditer(" " + command)]
-    if not exprs:
+def _names_expr(e):
+    """A jsonpath, go-template or custom-columns expression that reads only name-like leaves. Fail closed on a
+    bare object ({}, {@}, {{.}}), the root ($), recursion (..), any data field and every other leaf."""
+    e = re.sub(r"range\s+\.items(?:\[[^\]]*\])?", "range", e)
+    if re.search(r"(?<!meta)data|\$|\.\.|\.(?!\w)|\{\s*@?\s*\}", e, re.I):
         return False
-    for e in exprs:
-        e = re.sub(r"range\s+\.items(?:\[[^\]]*\])?", "range", e)
-        if re.search(r"(?<!meta)data|\.\.|\.(?!\w)|\{\s*@?\s*\}", e, re.I):
+    chains = re.findall(r"(?:\.\w+(?:\[[^\]]*\])?)+", e)
+    return bool(chains) and all(re.findall(r"\.(\w+)", c)[-1].lower() in _NAME_LEAVES for c in chains)
+
+
+def _names_only(toks):
+    """True when every output flag of one kubectl command prints names only: -o name or wide, or templates whose
+    every expression passes _names_expr. Anything else (yaml, json, template files, unknown) may print values."""
+    outputs, exprs = [], []
+    for i, t in enumerate(toks):
+        nxt = toks[i + 1] if i + 1 < len(toks) else ""
+        if t in ("-o", "--output"):
+            outputs.append(nxt)
+        elif t.startswith("--output="):
+            outputs.append(t[9:])
+        elif t.startswith("-o") and not t.startswith("--"):
+            outputs.append(t[2:].lstrip("="))
+        elif t == "--template":
+            exprs.append(nxt)
+        elif t.startswith("--template="):
+            exprs.append(t[11:])
+    if not outputs and not exprs:
+        return False
+    templated = bool(exprs)
+    for v in outputs:
+        fmt, _, e = v.partition("=")
+        if fmt.lower() in ("name", "wide"):
+            continue
+        if fmt.lower() not in _TEMPLATED:
             return False
-        chains = re.findall(r"(?:\.\w+(?:\[[^\]]*\])?)+", e)
-        if not chains or any(re.findall(r"\.(\w+)", c)[-1].lower() not in _NAME_LEAVES for c in chains):
-            return False
-    return True
+        templated = True
+        if e:
+            exprs.append(e)
+    return not (templated and not exprs) and all(_names_expr(e) for e in exprs)
+
+
+_SECRET_GET = dict(_COMPILED)["secret_get"]
+
+
+def _secret_output_part(part):
+    """True when this one command gets Secrets with output that can carry their values. Unparseable: True."""
+    if not _SECRET_GET.search(part):
+        return False
+    try:
+        toks = shlex.split(part)
+    except ValueError:
+        return True
+    low = [t.lower() for t in toks]
+    if "get" not in low:
+        return True
+    resources = [t for t in toks[low.index("get") + 1:] if not t.startswith("-")]
+    if not any(re.fullmatch(r"(?:[\w.-]+,)*secrets?(?:\.[\w.]*)?(?:/\S*)?(?:,[\w./-]+)*", r, re.I) for r in resources):
+        return False
+    return not _names_only(toks)
+
+
+def _commands(text):
+    """The command line split like the shell: at ; & | and newlines outside quotes, not at redirections (2>&1,
+    >&2, &>, >|), backslash escapes and line continuations honoured. ANSI-C quoting or unbalanced quotes return
+    the whole text, so a check over the parts is never looser than one over the line."""
+    text = text.replace("\\\n", " ")
+    if "$'" in text:
+        return [text]
+    parts, cur, quote, i = [], [], None, 0
+    while i < len(text):
+        ch = text[i]
+        prev, nxt = text[i - 1] if i else "", text[i + 1] if i + 1 < len(text) else ""
+        if ch == "\\" and quote != "'":
+            cur.append(text[i:i + 2]); i += 2; continue
+        if quote:
+            quote = None if ch == quote else quote
+        elif ch in "'\"":
+            quote = ch
+        elif ch == "\n" or ch == ";" or (ch == "&" and prev not in "<>" and nxt != ">") or (ch == "|" and prev != ">"):
+            parts.append("".join(cur)); cur = []; i += 1; continue
+        cur.append(ch); i += 1
+    if quote:
+        return [text]
+    return [p for p in parts + ["".join(cur)] if p.strip()]
 
 
 def classify(command):
     """[(category, segment)] for every gated operation in a command line. Detection runs on the whole text
     (a match anywhere counts); the segment is the piece of the command line it came from, for context checks."""
     hits = []
+    command = command.replace("\\\n", " ")     # a line continuation is one command
     segments = [s for s in _SPLIT.split(command) if s.strip()] or [command]
     for cat, rx in _COMPILED:
         if not rx.search(command):
@@ -329,9 +400,11 @@ def classify(command):
             hits.append(("record", command))
         elif sub not in _READONLY_CLI or re.search(r"[>]|\btee\b|\bset-content\b|\bout-file\b", command, re.I):
             hits.append(("security_control_disabling", command))
-    # a jsonpath or go-template on Secrets discloses values unless every expression in the command reads only names
-    hits = [(c, s) for c, s in hits if c != "secret_template"] + \
-           ([] if _secret_names_only(command) else [("credential_disclosure", s) for c, s in hits if c == "secret_template"])
+    # Getting Secrets is disclosure when one command (not two neighbours) can print their values
+    secret = [s for c, s in hits if c == "secret_get"]
+    hits = [(c, s) for c, s in hits if c != "secret_get"]
+    if secret and any(_secret_output_part(p) for p in _commands(command)):
+        hits += [("credential_disclosure", s) for s in secret]
     # git push with force, delete or mirror is a hard boundary as well as a push
     for cat, seg in list(hits):
         if cat == "git_push" and re.search(r"\s(?:--force(?:-with-lease)?\b|-f\b|--mirror\b|--delete\b|-d\b|--prune\b|\+\S+|:\S+)", seg):
