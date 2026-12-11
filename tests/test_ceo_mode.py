@@ -160,6 +160,21 @@ class Independent(Isolated):
         for cmd in ("helm upgrade app ./c", "kubectl apply -f k8s/", "argocd app sync shop-prod", "vercel --prod"):
             self.assertEqual(d(cmd, pol), "delegated", cmd)
 
+    def test_secret_names_and_file_writes_are_not_disclosure(self):
+        k = "kubectl -n app get secret"
+        for cmd in ("cat > values.yaml <<'EOF'\nexistingSecret: app-db-credentials\nEOF", "cat <<'EOF' > v.yaml\nname: x-credentials\nEOF",
+                    k + "s -o jsonpath='{.items[*].metadata.name}'", k + "s -o jsonpath='{range .items[*]}{.metadata.name}{\"\\n\"}{end}'",
+                    k + "s -o go-template='{{range .items}}{{.metadata.name}}{{end}}'", k + " x -o jsonpath='{.type} {.metadata.name}'"):
+            self.assertNotIn("credential_disclosure", [c for c, _ in P.classify(cmd)], cmd)
+        for cmd in (k + " x -o yaml", k + " x -o json", k + " x -o jsonpath='{.data.password}'", k + "s -o jsonpath='{.items[*].stringData}'",
+                    k + "s -o jsonpath='{.items[*]}'", k + " x -o jsonpath='{}'", k + " x -o jsonpath='{@}'", k + " x -o jsonpath='{..password}'",
+                    k + " x -o jsonpath='{.metadata.annotations}'", k + "s -o go-template='{{range .items}}{{.}}{{end}}'",
+                    k + " x -o go-template='{{index .data \"p\"}}'", k + "s -o go-template='{{range $s := .items}}{{$s}}{{end}}'",
+                    k + "s -o jsonpath='{range .items[?(@.metadata.name==\"x\")]}{.data.p}{end}'", k + " x -o jsonpath-file=t.txt",
+                    k + "s -o jsonpath='{.items[*].metadata.name}' && " + k + " x -o jsonpath='{.data}'",
+                    "cat ~/.aws/credentials", "cat ./gcp/app-credentials.json", "cat .env", "cat .env > copy.txt"):
+            self.assertIn("credential_disclosure", [c for c, _ in P.classify(cmd)], cmd)
+
     def test_credential_disclosure_is_denied_by_default(self):
         for cmd in ("kubectl get secret db -o yaml", "gh auth token", "cat .env", "printenv", "Get-Content .\\.env", "kubectl config view --raw"):
             self.assertEqual(d(cmd, INDEPENDENT), "deny", cmd)

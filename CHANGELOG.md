@@ -2,6 +2,12 @@
 
 All notable changes to this project are recorded here. The format follows Keep a Changelog, and the project uses semantic versioning.
 
+## [2.1.2] - 2026-12-12
+
+### Fixed
+
+- Approval gate false positives on `credential_disclosure`: writing a file with `cat > file` or `cat << EOF` whose text names a credentials Secret, and listing Secret names with a jsonpath or go-template that reads only names and similar metadata leaves. Templates that can print values (data fields, annotations, whole objects, recursion, template files) are still denied.
+
 ## [2.1.1] - 2026-12-06
 
 ### Changed
